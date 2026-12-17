@@ -6,6 +6,7 @@ import { payments, memberplans, plans, planRequests, memberAttendance } from "@/
 import { eq, and, count, sql, gte, lte, desc } from "drizzle-orm"
 import { hasPermission } from "@/app/lib/getPermission"
 import { PERMISSION_ACTIONS, PERMISSION_MODULES } from "@/app/interfaces/authInterface"
+import { isMemberUser, recentDayKeys, startOfDay, startOfMonth } from "@/app/lib/utils"
 
 export interface DashboardStats {
   totalMembers?: number
@@ -62,8 +63,8 @@ export async function getDashboardStats(): Promise<{ success: boolean; data?: Da
           .where(and(eq(memberplans.status, "active"), gte(memberplans.endDate, now))),
         db.select({ count: count() }).from(memberAttendance)
           .where(and(eq(memberAttendance.isPresent, true),
-            gte(memberAttendance.date, new Date(now.getFullYear(), now.getMonth(), now.getDate())),
-            lte(memberAttendance.date, new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59)))),
+            gte(memberAttendance.date, startOfDay(now)),
+            lte(memberAttendance.date, new Date(startOfDay(now).getTime() + 86400000 - 1)))),
       )
     }
     if (canReadPayments) {
@@ -72,7 +73,7 @@ export async function getDashboardStats(): Promise<{ success: boolean; data?: Da
           .where(eq(payments.status, "completed")),
         db.select({ total: sql<number>`COALESCE(SUM(${payments.amount}), 0)` }).from(payments)
           .where(and(eq(payments.status, "completed"),
-            gte(payments.paymentDate, new Date(now.getFullYear(), now.getMonth(), 1)))),
+            gte(payments.paymentDate, startOfMonth(now)))),
       )
     }
     if (canUpdateMembers) {
@@ -81,17 +82,17 @@ export async function getDashboardStats(): Promise<{ success: boolean; data?: Da
       )
     }
 
+    // Kick off the Clerk member fetch concurrently with the DB queries.
+    const clerkUsersPromise = canReadMembers
+      ? clerkClient().then(c => c.users.getUserList({ limit: 500 }))
+      : null
+
     const results = await Promise.all(queries)
     let idx = 0
 
     if (canReadMembers) {
-      const client = await clerkClient()
-      const users = await client.users.getUserList({ limit: 500 })
-      const members = users.data.filter(u => {
-        const metadata = u.privateMetadata as any
-        const userType = metadata?.user
-        return !userType || (userType !== 'admin' && userType !== 'staff')
-      })
+      const users = await clerkUsersPromise!
+      const members = users.data.filter(isMemberUser)
       stats.totalMembers = members.length
       stats.activeMembers = Number(results[idx][0]?.count || 0)
       stats.activePlansCount = Number(results[idx][0]?.count || 0)
@@ -187,17 +188,23 @@ export async function getRecentPayments(limit: number = 5): Promise<{ success: b
       .limit(limit)
 
     const userIds = [...new Set(rows.map(r => r.clerkUserId))]
-    let userMap = new Map<string, { firstName: string; lastName: string; imageUrl: string }>()
-    if (userIds.length > 0) {
-      const client = await clerkClient()
-      const users = await client.users.getUserList({ userId: userIds })
-      for (const u of users.data) {
-        userMap.set(u.id, { firstName: u.firstName ?? "", lastName: u.lastName ?? "", imageUrl: u.imageUrl })
-      }
-    }
 
-    const planRows = await db.select({ id: plans.id, name: plans.name }).from(plans)
-    const planMap = new Map(planRows.map(p => [p.id, p.name]))
+    // Clerk lookup and plan lookup are independent — run them concurrently.
+    const [userMap, planMap] = await Promise.all([
+      (async () => {
+        const map = new Map<string, { firstName: string; lastName: string; imageUrl: string }>()
+        if (userIds.length > 0) {
+          const client = await clerkClient()
+          const users = await client.users.getUserList({ userId: userIds })
+          for (const u of users.data) {
+            map.set(u.id, { firstName: u.firstName ?? "", lastName: u.lastName ?? "", imageUrl: u.imageUrl })
+          }
+        }
+        return map
+      })(),
+      db.select({ id: plans.id, name: plans.name }).from(plans)
+        .then(planRows => new Map(planRows.map(p => [p.id, p.name]))),
+    ])
 
     return {
       success: true,
@@ -238,14 +245,12 @@ export async function getAttendanceTrend(days: number = 7): Promise<{ success: b
       .orderBy(sql`MIN(${memberAttendance.date})`)
 
     const dataMap = new Map(rows.map(r => [r.sortKey, { date: r.dateLabel, checkIns: Number(r.checkIns) }]))
-    const data: AttendanceTrend[] = []
-    const now = new Date()
-    for (let i = days - 1; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i)
-      const key = d.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit' })
-      const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
-      data.push(dataMap.get(key) || { date: label, checkIns: 0 })
-    }
+
+    // Locale-independent day keys guarantee DB rows always line up with the
+    // generated window (the previous 'en-US' labels could silently mismatch).
+    const data: AttendanceTrend[] = recentDayKeys(days).map(({ key, label }) => (
+      dataMap.get(key) || { date: label, checkIns: 0 }
+    ))
     return { success: true, data }
   } catch (error) {
     console.error("Staff attendance trend error:", error)
