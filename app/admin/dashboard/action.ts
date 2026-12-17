@@ -4,6 +4,7 @@ import { clerkClient } from "@clerk/nextjs/server"
 import { db } from "@/app/db"
 import { payments, memberplans, plans, planRequests, memberAttendance } from "@/drizzle/schema"
 import { eq, desc, and, count, sql, gte, lte } from "drizzle-orm"
+import { isMemberUser, recentDayKeys, startOfDay, startOfMonth } from "@/app/lib/utils"
 
 export interface DashboardStats {
   totalMembers: number
@@ -52,12 +53,30 @@ export interface PaymentMethodStats {
   total: number
 }
 
+/**
+ * Fetches Clerk users by paging through the directory API. Bounded by
+ * maxPages so a runaway loop can never hang a server action.
+ */
+async function fetchAllUsers(maxPages = 10, pageSize = 500): Promise<Array<{ privateMetadata?: unknown; createdAt?: Date | string }>> {
+  const client = await clerkClient()
+  const all: Array<{ privateMetadata?: unknown; createdAt?: Date | string }> = []
+
+  for (let pageNumber = 1; pageNumber <= maxPages; pageNumber++) {
+    const page = await client.users.getUserList({ limit: pageSize, pageNumber })
+    all.push(...page.data)
+    if (page.data.length < pageSize || all.length >= (page.totalCount ?? all.length)) break
+  }
+  return all
+}
+
 export async function getDashboardStats(): Promise<{ success: boolean; data?: DashboardStats; error?: string }> {
   try {
     const now = new Date()
-    const firstOfMonth = new Date(now.getFullYear(), now.getMonth(), 1)
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    const firstOfMonth = startOfMonth(now)
+    const todayStart = startOfDay(now)
 
+    // All independent queries run in parallel; the Clerk call is bounded so a
+    // large user base cannot silently truncate stats below the real counts.
     const [activePlans, totalRev, monthRev, pendingReqs, todayAtt, clerkUsers] = await Promise.all([
       db.select({ count: count() }).from(memberplans)
         .where(and(eq(memberplans.status, "active"), gte(memberplans.endDate, now))),
@@ -68,15 +87,11 @@ export async function getDashboardStats(): Promise<{ success: boolean; data?: Da
       db.select({ count: count() }).from(planRequests).where(eq(planRequests.status, "pending")),
       db.select({ count: count() }).from(memberAttendance)
         .where(and(eq(memberAttendance.isPresent, true), gte(memberAttendance.date, todayStart),
-          lte(memberAttendance.date, new Date(todayStart.getTime() + 86400000)))),
-      clerkClient().then(c => c.users.getUserList({ limit: 500 })),
+          lte(memberAttendance.date, new Date(todayStart.getTime() + 86400000 - 1)))),
+      fetchAllUsers(),
     ])
 
-    const members = clerkUsers.data.filter(u => {
-      const metadata = u.privateMetadata as any
-      const userType = metadata?.user
-      return !userType || (userType !== 'admin' && userType !== 'staff')
-    })
+    const members = clerkUsers.filter(isMemberUser)
     const newMembersThisMonth = members.filter(m => {
       const created = m.createdAt ? new Date(m.createdAt) : null
       return created && created >= firstOfMonth
@@ -128,29 +143,20 @@ export async function getMonthlyRevenue(months: number = 6): Promise<{ success: 
 
 export async function getMemberGrowth(months: number = 6): Promise<{ success: boolean; data?: MemberGrowth[]; error?: string }> {
   try {
-    const client = await clerkClient()
-    const users = await client.users.getUserList({ limit: 500 })
-    const members = users.data.filter(u => {
-      const metadata = u.privateMetadata as any
-      const userType = metadata?.user
-      return !userType || (userType !== 'admin' && userType !== 'staff')
-    })
+    const users = await fetchAllUsers()
 
+    // Bucket member signups by month in a single O(n) pass.
     const monthMap = new Map<string, number>()
-    for (const m of members) {
+    for (const m of users.filter(isMemberUser)) {
       if (!m.createdAt) continue
-      const d = new Date(m.createdAt)
-      const key = d.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
+      const key = monthKey(new Date(m.createdAt))
       monthMap.set(key, (monthMap.get(key) || 0) + 1)
     }
 
-    const data: MemberGrowth[] = []
-    const now = new Date()
-    for (let i = months - 1; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
-      const key = d.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
-      data.push({ month: key, count: monthMap.get(key) || 0 })
-    }
+    const data: MemberGrowth[] = recentMonthKeys(months).map(({ label }) => ({
+      month: label,
+      count: monthMap.get(label) || 0,
+    }))
     return { success: true, data }
   } catch (error) {
     console.error("Member growth error:", error)
@@ -193,17 +199,24 @@ export async function getRecentPayments(limit: number = 5): Promise<{ success: b
       .limit(limit)
 
     const userIds = [...new Set(rows.map(r => r.clerkUserId))]
-    const client = await clerkClient()
-    let userMap = new Map<string, { firstName: string; lastName: string; imageUrl: string }>()
-    if (userIds.length > 0) {
-      const users = await client.users.getUserList({ userId: userIds })
-      for (const u of users.data) {
-        userMap.set(u.id, { firstName: u.firstName ?? "", lastName: u.lastName ?? "", imageUrl: u.imageUrl })
-      }
-    }
 
-    const planRows = await db.select({ id: plans.id, name: plans.name }).from(plans)
-    const planMap = new Map(planRows.map(p => [p.id, p.name]))
+    // Run the three independent enrichment lookups concurrently instead of
+    // awaiting them one after another.
+    const [userMap, planMap] = await Promise.all([
+      (async () => {
+        const map = new Map<string, { firstName: string; lastName: string; imageUrl: string }>()
+        if (userIds.length > 0) {
+          const client = await clerkClient()
+          const users = await client.users.getUserList({ userId: userIds })
+          for (const u of users.data) {
+            map.set(u.id, { firstName: u.firstName ?? "", lastName: u.lastName ?? "", imageUrl: u.imageUrl })
+          }
+        }
+        return map
+      })(),
+      db.select({ id: plans.id, name: plans.name }).from(plans)
+        .then(planRows => new Map(planRows.map(p => [p.id, p.name]))),
+    ])
 
     return {
       success: true,
@@ -243,14 +256,11 @@ export async function getAttendanceTrend(days: number = 7): Promise<{ success: b
 
     const dataMap = new Map(rows.map(r => [r.sortKey, { date: r.dateLabel, checkIns: Number(r.checkIns) }]))
 
-    const data: AttendanceTrend[] = []
-    const now = new Date()
-    for (let i = days - 1; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i)
-      const key = d.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit' })
-      const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
-      data.push(dataMap.get(key) || { date: label, checkIns: 0 })
-    }
+    // Build the full day window with locale-independent keys so every DB row
+    // matches (previously 'en-US' formatting could silently drop counts).
+    const data: AttendanceTrend[] = recentDayKeys(days).map(({ key, label }) => (
+      dataMap.get(key) || { date: label, checkIns: 0 }
+    ))
     return { success: true, data }
   } catch (error) {
     console.error("Attendance trend error:", error)

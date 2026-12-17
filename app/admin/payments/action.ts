@@ -83,38 +83,42 @@ export async function readAllPayments(
       .where(where)
       .orderBy(desc(payments.paymentDate))
 
-    // Enrich with Clerk user data
+    // Enrich with Clerk user data — the member, recorder and plan lookups are
+    // independent, so run all three concurrently.
     const userIds = [...new Set(rows.map(r => r.clerkUserId))]
     const client = await clerkClient()
-    const userMap = new Map<string, { firstName: string; lastName: string; email: string; imageUrl: string }>()
+    const recordedByIds = [...new Set(rows.map(r => r.recordedBy).filter(Boolean) as string[])]
 
-    if (userIds.length > 0) {
-      const users = await client.users.getUserList({ userId: userIds })
-      for (const u of users.data) {
-        userMap.set(u.id, {
-          firstName: u.firstName ?? "",
-          lastName: u.lastName ?? "",
-          email: u.emailAddresses?.[0]?.emailAddress ?? "",
-          imageUrl: u.imageUrl,
-        })
-      }
+    const [users, recorders, planRows] = await Promise.all([
+      userIds.length > 0
+        ? client.users.getUserList({ userId: userIds })
+        : Promise.resolve({ data: [] as any[] }),
+      recordedByIds.length > 0
+        ? client.users.getUserList({ userId: recordedByIds })
+        : Promise.resolve({ data: [] as any[] }),
+      db.select().from(plans),
+    ])
+
+    const userMap = new Map<string, { firstName: string; lastName: string; email: string; imageUrl: string }>()
+    for (const u of users.data) {
+      userMap.set(u.id, {
+        firstName: u.firstName ?? "",
+        lastName: u.lastName ?? "",
+        email: u.emailAddresses?.[0]?.emailAddress ?? "",
+        imageUrl: u.imageUrl,
+      })
     }
 
     // Enrich recorder names
-    const recordedByIds = [...new Set(rows.map(r => r.recordedBy).filter(Boolean) as string[])]
     const recorderMap = new Map<string, { firstName: string; lastName: string; email: string }>()
-    if (recordedByIds.length > 0) {
-      const recorders = await client.users.getUserList({ userId: recordedByIds })
-      for (const u of recorders.data) {
-        recorderMap.set(u.id, {
-          firstName: u.firstName ?? "",
-          lastName: u.lastName ?? "",
-          email: u.emailAddresses?.[0]?.emailAddress ?? "",
-        })
-      }
+    for (const u of recorders.data) {
+      recorderMap.set(u.id, {
+        firstName: u.firstName ?? "",
+        lastName: u.lastName ?? "",
+        email: u.emailAddresses?.[0]?.emailAddress ?? "",
+      })
     }
 
-    const planRows = await db.select().from(plans)
     const planMap = new Map(planRows.map(p => [p.id, p.name]))
 
     const enriched: EnrichedPayment[] = rows.map(r => {
